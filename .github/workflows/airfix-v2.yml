@@ -1,0 +1,216 @@
+name: Armbat AIR diagnostic build v2
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: dima-xd/armbat
+          ref: 51b469e25aaa82995b7d740deba5e1df03d33b58
+          submodules: recursive
+          persist-credentials: false
+      - name: Apply AIR compatibility patch
+        shell: bash
+        run: |
+          cat > /tmp/armbat-air.patch <<'ARMBAT_AIR_PATCH'
+          diff --git a/app/src/main/java/dev/armbat/GuestAirCompat.java b/app/src/main/java/dev/armbat/GuestAirCompat.java
+          new file mode 100644
+          index 0000000..4fd8d6b
+          --- /dev/null
+          +++ b/app/src/main/java/dev/armbat/GuestAirCompat.java
+          @@ -0,0 +1,45 @@
+          +package dev.armbat;
+          +
+          +import android.content.Context;
+          +import java.io.File;
+          +import java.io.IOException;
+          +
+          +/** Resolves the guest's own native library for legacy Adobe AIR. */
+          +public final class GuestAirCompat {
+          +    private static volatile String guestLibraryDirectory;
+          +
+          +    private GuestAirCompat() {}
+          +
+          +    static void setGuestLibraryDirectory(String directory) {
+          +        guestLibraryDirectory = directory;
+          +    }
+          +
+          +    static String resolveLibraryPath(String directory, String name) {
+          +        // A caller can request a library name, not an arbitrary host file.
+          +        if (directory == null || name == null || !name.matches("lib[A-Za-z0-9_.+-]+\\.so")) {
+          +            return null;
+          +        }
+          +        try {
+          +            File root = new File(directory).getCanonicalFile();
+          +            File library = new File(root, name).getCanonicalFile();
+          +            if (root.equals(library.getParentFile()) && library.isFile()) {
+          +                return library.getPath();
+          +            }
+          +        } catch (IOException | SecurityException ignored) {
+          +            // Caller gets the explicit failure below; never manufacture a path.
+          +        }
+          +        return null;
+          +    }
+          +
+          +    public static String getNativeLibraryPath(Context context, String name) {
+          +        // Only use the directory prepared for the current guest. Never expose
+          +        // host nativeLibraryDir (which contains 64-bit container libraries).
+          +        String path = resolveLibraryPath(guestLibraryDirectory, name);
+          +        if (path != null) {
+          +            ArmbatLog.INSTANCE.i("Armbat", "AIR compatibility: resolved native library " + name);
+          +        } else {
+          +            ArmbatLog.INSTANCE.w("Armbat", "AIR compatibility: guest native library missing: " + name);
+          +        }
+          +        return path;
+          +    }
+          +}
+          diff --git a/app/src/main/java/dev/armbat/GuestDex.kt b/app/src/main/java/dev/armbat/GuestDex.kt
+          index 46f7fb1..faf060d 100644
+          --- a/app/src/main/java/dev/armbat/GuestDex.kt
+          +++ b/app/src/main/java/dev/armbat/GuestDex.kt
+          @@ -36,6 +36,7 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
+           import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
+           import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation
+           import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10x
+          +import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11x
+           import com.android.tools.smali.dexlib2.iface.Method
+           import com.android.tools.smali.dexlib2.rewriter.MethodRewriter
+           import com.android.tools.smali.dexlib2.immutable.reference.ImmutableFieldReference
+          @@ -92,7 +93,7 @@ import java.util.zip.ZipFile
+           object GuestDex {
+           
+               /** Bump when the rewrite rules or the cache layout change. */
+          -    private const val CACHE_VERSION = 42
+          +    private const val CACHE_VERSION = 43
+           
+               private const val CACHE_MARKER = ".ok"
+               private const val DEX_CLASS_LOADER_CLASS = "Ldalvik/system/DexClassLoader;"
+          @@ -499,6 +500,38 @@ object GuestDex {
+                           val fallback = MethodRewriter(rewriters)
+                           return object : Rewriter<Method> {
+                               override fun rewrite(method: Method): Method {
+          +                        // Legacy AIR asks PackageManager for the AIR runtime package,
+          +                        // which need not exist as an installed application here. Its
+          +                        // native code assumes GetNativeLibraryPath never returns null.
+          +                        if (method.definingClass == "Lcom/adobe/air/utils/Utils;" &&
+          +                            method.name == "GetNativeLibraryPath" &&
+          +                            (method.accessFlags and 0x0008) != 0 &&
+          +                            method.returnType == "Ljava/lang/String;" &&
+          +                            method.parameterTypes.map { it.toString() } ==
+          +                                listOf("Landroid/content/Context;", "Ljava/lang/String;") &&
+          +                            method.implementation != null
+          +                        ) {
+          +                            val call = ImmutableInstruction3rc(
+          +                                Opcode.INVOKE_STATIC_RANGE, 0, 2,
+          +                                ImmutableMethodReference(
+          +                                    "Ldev/armbat/GuestAirCompat;", "getNativeLibraryPath",
+          +                                    listOf("Landroid/content/Context;", "Ljava/lang/String;"),
+          +                                    "Ljava/lang/String;",
+          +                                ),
+          +                            )
+          +                            val body = ImmutableMethodImplementation(
+          +                                2,
+          +                                listOf(call,
+          +                                    ImmutableInstruction11x(Opcode.MOVE_RESULT_OBJECT, 0),
+          +                                    ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0)),
+          +                                emptyList(), emptyList(),
+          +                            )
+          +                            return ImmutableMethod(
+          +                                method.definingClass, method.name, method.parameters,
+          +                                method.returnType, method.accessFlags, method.annotations,
+          +                                method.hiddenApiRestrictions, body,
+          +                            )
+          +                        }
+                                   // Only an instance method that returns nothing can be
+                                   // replaced by "call the helper, then return". A static
+                                   // method has no receiver to pass, and a method with a
+          diff --git a/app/src/main/java/dev/armbat/GuestLauncher.kt b/app/src/main/java/dev/armbat/GuestLauncher.kt
+          index 3eeb4db..40eea54 100644
+          --- a/app/src/main/java/dev/armbat/GuestLauncher.kt
+          +++ b/app/src/main/java/dev/armbat/GuestLauncher.kt
+          @@ -1924,6 +1924,9 @@ class GuestLauncher(private val host: Activity) {
+                   val libraryDir = native.directory?.let { directory ->
+                       if (native.host) directory else File(host.codeCacheDir, "armbat/app-libs").absolutePath
+                   }
+          +        // AIR's helper can be called with a context naming its old runtime
+          +        // package instead of this archive. Keep the actual guest library root.
+          +        GuestAirCompat.setGuestLibraryDirectory(libraryDir)
+                   // A 64-bit archive names its activity's library in the manifest, the
+                   // way android.app.NativeActivity reads it, and the container's stand-in
+                   // for that class never loads anything: the file is resolved here.
+          diff --git a/app/src/test/java/dev/armbat/GuestAirCompatTest.kt b/app/src/test/java/dev/armbat/GuestAirCompatTest.kt
+          new file mode 100644
+          index 0000000..a867485
+          --- /dev/null
+          +++ b/app/src/test/java/dev/armbat/GuestAirCompatTest.kt
+          @@ -0,0 +1,23 @@
+          +package dev.armbat
+          +
+          +import java.nio.file.Files
+          +import org.junit.Assert.assertEquals
+          +import org.junit.Assert.assertNull
+          +import org.junit.Test
+          +
+          +class GuestAirCompatTest {
+          +    @Test fun resolvesOnlyExistingGuestLibraries() {
+          +        val root = Files.createTempDirectory("armbat-air-").toFile()
+          +        try {
+          +            val file = root.resolve("libCore.so").apply { writeText("test fixture") }
+          +            assertEquals(file.canonicalPath, GuestAirCompat.resolveLibraryPath(root.path, "libCore.so"))
+          +            assertNull(GuestAirCompat.resolveLibraryPath(root.path, "libMissing.so"))
+          +            assertNull(GuestAirCompat.resolveLibraryPath(root.path, "../libCore.so"))
+          +            assertNull(GuestAirCompat.resolveLibraryPath(root.path, "/libCore.so"))
+          +            assertNull(GuestAirCompat.resolveLibraryPath(null, "libCore.so"))
+          +            assertNull(GuestAirCompat.resolveLibraryPath(root.path, null))
+          +        } finally {
+          +            root.deleteRecursively()
+          +        }
+          +    }
+          +}
+          ARMBAT_AIR_PATCH
+          git apply --check /tmp/armbat-air.patch
+          git apply /tmp/armbat-air.patch
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+      - name: SDK components
+        run: sdkmanager --install 'platforms;android-37.0' 'build-tools;36.0.0' 'ndk;29.0.13113456' 'cmake;3.31.6'
+      - name: Prepare guest sysroot
+        run: bash runtime/sysroot/tools/fetch-sysroot.sh
+      - name: Resolve Compose compiler directly
+        shell: bash
+        run: |
+          python3 - <<'PYEDIT'
+          from pathlib import Path
+          p = Path("settings.gradle.kts")
+          s = p.read_text()
+          s = s.replace("pluginManagement {", """pluginManagement {
+              resolutionStrategy {
+                  eachPlugin {
+                      if (requested.id.id == "org.jetbrains.kotlin.plugin.compose") {
+                          useModule("org.jetbrains.kotlin:compose-compiler-gradle-plugin:" + requested.version)
+                      }
+                  }
+              }""", 1)
+          s = s.replace("        google()\n        mavenCentral()", "        mavenCentral()\n        google()", 1)
+          p.write_text(s)
+          PYEDIT
+          curl --retry 2 --max-time 30 --silent --show-error --output /dev/null --write-out 'Maven Central plugin HTTP %{http_code}\n' 'https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/compose-compiler-gradle-plugin/2.3.0/compose-compiler-gradle-plugin-2.3.0.pom' || true
+      - name: Unit tests and debug APK
+        run: ./gradlew --no-daemon --refresh-dependencies --info --stacktrace :app:testDebugUnitTest :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: armbat-air-diagnostic-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
